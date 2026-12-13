@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+runs/
+viewer/node_modules/
+viewer/dist/
+viewer/data.json
+.DS_Store
+viewer/pictures/
+kernel/hashgrid
