@@ -74,3 +74,67 @@ class FrequencyEncoding(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         angles = (x[:, :, None] * self.scales).flatten(1)
         return torch.cat([x * 2 - 1, torch.sin(angles), torch.cos(angles)], dim=1)
+
+
+class HashEncoding(nn.Module):
+    def __init__(self, dim: int, cfg: EncodingConfig, seed: int = 0):
+        super().__init__()
+        if dim not in (2, 3):
+            raise ValueError("the hash encoding is implemented for 2 and 3 dimensions")
+        self.dim, self.cfg = dim, cfg
+        self.resolutions = level_resolutions(cfg)
+        self.table_size = 2 ** cfg.log2_table
+        self.out_dim = cfg.levels * cfg.features
+        # a level is stored densely (one row per vertex, no collisions) when all its vertices fit in the table
+        self.rows = [min((res + 1) ** dim, self.table_size) for res in self.resolutions]
+        self.dense = [(res + 1) ** dim <= self.table_size for res in self.resolutions]
+        generator = torch.Generator().manual_seed(seed)
+        self.tables = nn.ParameterList(
+            nn.Parameter((torch.rand(rows, cfg.features, generator=generator) * 2 - 1) * 1e-4) for rows in self.rows)
+        corners = torch.tensor([[(c >> axis) & 1 for axis in range(dim)] for c in range(2 ** dim)], dtype=torch.long)
+        self.register_buffer("corners", corners, persistent=False)                      # [2^d, d]
+        self.register_buffer("primes", torch.tensor(PRIMES[:dim], dtype=torch.long), persistent=False)
+
+    def vertex_rows(self, level: int, vertices: torch.Tensor) -> torch.Tensor:
+        """Table row of each integer grid vertex ``[..., d]`` at a level."""
+        if self.dense[level]:
+            stride = self.resolutions[level] + 1
+            index = vertices[..., 0]
+            for axis in range(1, self.dim):
+                index = index + vertices[..., axis] * stride ** axis
+            return index
+        hashed = vertices[..., 0] * self.primes[0]
+        for axis in range(1, self.dim):
+            hashed = hashed ^ (vertices[..., axis] * self.primes[axis])
+        return hashed % self.table_size
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """``[B, d]`` coordinates in [0, 1] -> ``[B, levels * features]``."""
+        outputs = []
+        for level, res in enumerate(self.resolutions):
+            position = x * res
+            if not self.cfg.interpolate:
+                nearest = position.round().long().clamp(0, res)
+                outputs.append(self.tables[level][self.vertex_rows(level, nearest)])
+                continue
+            base = position.floor().clamp(0, res - 1)                                   # so that x = 1 uses the last cell
+            frac = position - base
+            vertices = base.long()[:, None, :] + self.corners[None, :, :]               # [B, 2^d, d]
+            weights = torch.where(self.corners[None, :, :] == 1, frac[:, None, :], 1 - frac[:, None, :]).prod(dim=2)
+            rows = self.tables[level][self.vertex_rows(level, vertices)]                # [B, 2^d, F]
+            outputs.append((rows * weights[:, :, None]).sum(dim=1))
+        return torch.cat(outputs, dim=1)
+
+    def level_stats(self) -> list[dict]:
+        """Per level: resolution, vertices, rows, and how many vertices share each row on average."""
+        return [{"level": level, "resolution": res, "vertices": (res + 1) ** self.dim, "rows": rows, "dense": dense,
+                 "vertices_per_row": (res + 1) ** self.dim / rows}
+                for level, (res, rows, dense) in enumerate(zip(self.resolutions, self.rows, self.dense))]
+
+
+def build_encoding(dim: int, cfg: EncodingConfig, seed: int = 0) -> nn.Module:
+    if cfg.kind == "identity":
+        return IdentityEncoding(dim)
+    if cfg.kind == "frequency":
+        return FrequencyEncoding(dim, cfg.frequencies)
+    return HashEncoding(dim, cfg, seed)
