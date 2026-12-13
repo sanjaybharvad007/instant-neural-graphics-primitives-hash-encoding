@@ -103,3 +103,145 @@ The large frequency model exists so that the hash encoding is compared with some
 **Study design.** Three seeds per setting. Tables give the mean with the lowest and highest seed.
 
 ---
+
+## 4. Results
+
+### 4.1 Photos
+
+![Quality against training time](results/figures/fig2_training_curves.png)
+
+| Photo | Model | Steps | Seconds | Final PSNR, dB | Seconds to 20 dB | Hash PSNR after the same time |
+|---|---|---:|---:|---:|---:|---:|
+| china | raw coordinates | 1,000 | 10 | 17.39 (17.28–17.56) | never | 25.6 |
+| china | frequency | 1,000 | 14 | 19.72 (19.62–19.86) | never | 27.0 |
+| china | frequency, large MLP | 600 | 119 | 21.07 (21.01–21.21) | 91 | 32.6 |
+| china | hash | 1,000 | 59 | 32.56 (32.45–32.63) | 2.9 | |
+| flower | raw coordinates | 1,000 | 12 | 22.21 (22.14–22.25) | 2.2 | 38.3 |
+| flower | frequency | 1,000 | 12 | 26.37 (25.99–26.61) | 0.5 | 38.4 |
+| flower | frequency, large MLP | 600 | 149 | 28.84 (28.77–28.88) | 20 | 42.2 |
+| flower | hash | 1,000 | 59 | 42.15 (41.86–42.39) | 1.5 | |
+
+The last column is the fair comparison: what the hash model had reached by the moment each other model stopped. It is ahead of every baseline at that baseline's own finishing time, by 7 to 16 dB.
+
+The seed ranges are a few hundredths to a few tenths of a dB. The gap between the hash model and any baseline is at least 11 dB.
+
+Per step, the hash model is the most expensive of the small models (59 ms against 14 ms for the small frequency model) and half the cost of the large one (199 ms). Its advantage comes from how much each step achieves.
+
+In the first second of training the small frequency model is ahead: it takes cheaper steps and the hash tables start near zero. The curves cross at about 2 seconds.
+
+The figure at the top shows what the numbers look like. Raw coordinates give a blur. The frequency models show the building and lose the texture, with a woven artefact from the axis-aligned sines. The hash model keeps roof tiles and foliage.
+
+![The hash model during training](results/figures/fig7_progress.png)
+
+### 4.2 Table size and collisions
+
+![Table size sweep](results/figures/fig3_table_size.png)
+
+| Rows per level | Parameters | Levels that hash (of 12) | Vertices per row, finest level | PSNR, dB |
+|---:|---:|---:|---:|---:|
+| 1,024 | 24,687 | 8 | 257 | 22.11 (22.07–22.16) |
+| 4,096 | 65,811 | 6 | 64 | 25.04 (24.92–25.11) |
+| 16,384 | 185,437 | 4 | 16 | 29.60 (29.41–29.88) |
+| 32,768 | 305,423 | 3 | 8 | 32.56 (32.45–32.63) |
+| 65,536 | 487,121 | 2 | 4 | 34.40 (33.68–34.93) |
+| 262,144 | 995,667 | 1 | 1.0 | 35.55 (34.13–36.40) |
+
+Three things to read off this table.
+
+**Quality tracks memory with no cliff.** Each doubling of the table is worth 1.5 to 3 dB until collisions are nearly gone. The encoding does not fall apart when hashing begins; it loses a little at a time.
+
+**Heavy collisions are survivable.** At 1,024 rows, two thirds of the levels are hashed and each row of the finest level is shared by 257 vertices. The result, 22.1 dB with 24,687 parameters, is still better than the large frequency model's 21.1 dB with 209,155.
+
+**The last doubling buys little.** Going from 4 vertices per row to 1 quadruples the finest table and adds 1.2 dB, with a seed range wider than that gain. Time per step barely changes with table size (56 to 65 s per 1,000 steps), since a lookup costs the same in a small table or a large one at these sizes.
+
+### 4.3 Levels and interpolation
+
+![Level sweep](results/figures/fig4_levels.png)
+
+| Levels | Parameters | PSNR, dB | Seconds |
+|---:|---:|---:|---:|
+| 2 | 70,373 | 21.68 (21.61–21.80) | 18 |
+| 4 | 106,089 | 26.90 (26.68–27.23) | 28 |
+| 8 | 207,629 | 30.81 (30.75–30.91) | 46 |
+| 12 | 305,423 | 32.56 (32.45–32.63) | 59 |
+| 16 | 404,091 | 33.84 (33.77–33.92) | 81 |
+
+The coarsest and finest resolutions are the same in every row; only the number of grids in between changes. Two levels (one 8-cell grid and one 512-cell grid) reach 21.7 dB. Filling in the intermediate scales is worth another 12 dB. Time grows linearly with levels and quality does not, so the right count depends on the budget.
+
+| Lookup | PSNR, dB | Seconds |
+|---|---:|---:|
+| bilinear interpolation of 4 vertices | 32.56 (32.45–32.63) | 59 |
+| nearest vertex | 31.27 (31.24–31.30) | 20 |
+
+Snapping to the nearest vertex is 2.9 times faster and costs 1.3 dB. On this task that is a good trade, and it should not be generalised: the photo is sampled only at pixel centres, and the finest grid (512 across) is close to the pixel grid (640 across), so there is little between vertices to interpolate. A nearest-vertex field is piecewise constant, which shows as blocks when the image is rendered above its training resolution and gives zero gradients with respect to position, which the 3-D tasks rely on.
+
+### 4.4 A smooth 3-D shape: no benefit
+
+| Model | Parameters | Inside/outside IoU | Error near the surface | Seconds |
+|---|---:|---:|---:|---:|
+| frequency, 2×64 MLP | 6,785 | 0.957 (0.947–0.970) | 0.0015 (0.0013–0.0018) | 18 |
+| hash, 2×64 MLP | 265,961 | 0.958 (0.945–0.967) | 0.0014 (0.0012–0.0016) | 77 |
+
+The two are indistinguishable in quality. The hash model has 39 times the parameters and takes 4.4 times as long.
+
+The shape is a torus, a sphere and a rounded box. Its distance function is smooth almost everywhere and has no fine detail. A small MLP with a few sine features can represent that directly; the hash tables have nothing to add. The encoding's benefit is proportional to how much high-frequency content there is to store.
+
+### 4.5 A small radiance field: better per step, level per second
+
+![Radiance field](results/figures/fig5_nerf.png)
+
+The network outputs density and colour at 3-D points and is trained only by comparing rendered rays with pixels of 24 photographs.
+
+| Model | Seconds per 100 steps | PSNR at step 400 | Seconds to 30 dB | PSNR after 86 s |
+|---|---:|---:|---:|---:|
+| frequency, 2×64 MLP | 4.6 | 30.8 | 17 | 39.2 (39.0–39.6) |
+| hash, 2×64 MLP | 21.5 | 39.6 | 31 | 39.6 (36.5–41.9) |
+
+Per optimisation step the hash model learns much faster: 39.6 dB after 400 steps against 30.8. Each of its steps costs 4.7 times as much on a CPU. Given the same 86 seconds, the frequency model takes 1,800 steps and arrives at 39.2 dB. On wall-clock time the two are level, and the frequency model reaches 30 dB first.
+
+The hash model's seed range is also wide (5.4 dB against 0.6).
+
+This is a small, smooth scene at 48×48 pixels, the same shapes as §4.4. It is the 3-D counterpart of that result with more headroom. See §6 for why this does not transfer to real scenes on a GPU.
+
+### 4.6 The C inference kernel
+
+`kernel/hashgrid.c` evaluates a trained photo model at any resolution: about 230 lines of C with OpenMP, no dependencies. Its output matches PyTorch to within one of 255 levels, with 0.001% of values differing at all.
+
+![Inference throughput](results/figures/fig6_kernel.png)
+
+Megapixels per second at 1280×854, twice the training resolution:
+
+| Engine | Mpix/s | Against PyTorch |
+|---|---:|---:|
+| PyTorch, 1 thread | 0.46 | 1.0× |
+| C, textbook MLP loop, 1 thread | 0.59 | 1.3× |
+| C, vectorisable MLP loop, 1 thread | 1.91 | 4.2× |
+| C, vectorisable MLP loop, 2 threads | 3.81 | 8.3× |
+
+The first version of the kernel was only 1.3 times faster than PyTorch. The time was in the MLP, written the obvious way:
+
+```c
+for (o = 0; o < n_out; o++) {            /* for each output ...          */
+    float s = bias[o];
+    for (i = 0; i < n_in; i++)           /* ... sum over the inputs      */
+        s += w[o][i] * x[i];
+    y[o] = s;
+}
+```
+
+The inner loop is one running floating-point sum. C does not allow the compiler to reorder it, so it cannot use vector instructions without `-ffast-math`. Swapping the loops gives every output its own accumulator:
+
+```c
+memcpy(y, bias, n_out * sizeof(float));
+for (i = 0; i < n_in; i++) {             /* for each input ...           */
+    if (x[i] == 0) continue;             /* (zero after ReLU: skip)      */
+    for (o = 0; o < n_out; o++)          /* ... add it to every output   */
+        y[o] += w_t[i][o] * x[i];
+}
+```
+
+Now the inner loop is independent across `o` and vectorises as written. That change alone is 3.2×, with the same compiler flags. Both forms are in the source behind a compile-time switch, and a test checks they produce the same image. Two threads give a further 2.0× on this two-core machine.
+
+These are CPU numbers from a small scalar kernel. The published system runs on a GPU with hand-tuned CUDA and is orders of magnitude faster; nothing here measures that.
+
+---
