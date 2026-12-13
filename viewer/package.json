@@ -1,0 +1,16 @@
+{
+  "name": "ingp-viewer",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Four encodings fitting the same photo, compared at equal training time",
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p .",
+    "test": "tsc -p . && node --test dist/test/*.test.js",
+    "data": "cp ../results/viewer_data.json data.json && rm -rf pictures && cp -r ../results/pictures pictures"
+  },
+  "devDependencies": {
+    "@types/node": ">=20",
+    "typescript": ">=5.4"
+  }
+}
