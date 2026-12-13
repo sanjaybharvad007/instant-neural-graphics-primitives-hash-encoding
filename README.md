@@ -245,3 +245,218 @@ Now the inner loop is independent across `o` and vectorises as written. That cha
 These are CPU numbers from a small scalar kernel. The published system runs on a GPU with hand-tuned CUDA and is orders of magnitude faster; nothing here measures that.
 
 ---
+
+## 5. What did not work
+
+The full log is in [`docs/EXPERIMENT_LOG.md`](docs/EXPERIMENT_LOG.md).
+
+- **Comparing only against small baselines.** The first comparison was hash (305k parameters) against a 7k-parameter frequency model, which flatters the hash encoding. A 209k-parameter frequency model was added. It closes 1.4 dB of a 13 dB gap.
+- **The large frequency model diverged at the hash model's learning rate.** At 0.01 it sat at 9.4 dB. Each model now uses the better of a small grid (0.003 for that one).
+- **The radiance-field comparison was first run at equal steps**, which showed the hash model 9 dB ahead. The frequency model had used a fifth of the time. Re-run at equal time, the gap is 0.4 dB.
+- **The shape task was expected to show the encoding's benefit in 3-D.** It shows none (§4.4).
+- **The first C kernel was barely faster than PyTorch** (1.3×). Profiling by elimination pointed at the MLP, and the loop interchange in §4.6 fixed it.
+- **The "textbook" baseline was at first unfairly slow.** After the weights were transposed for the fast loop, the textbook loop read them with a stride and dropped to 0.43 Mpix/s. It now reads its own row-major copy (0.59).
+
+---
+
+## 6. Limitations
+
+- **CPU only.** The hash encoding was designed for GPUs, where thousands of table lookups run in parallel and a tiny MLP is nearly free. On a CPU in PyTorch the lookups are comparatively expensive, which is why per-second results (§4.4, §4.5) are less favourable than per-step ones. The paper's headline speed claims are about GPU implementations and are not tested here.
+- **Small problems.** A 640×427 photo, a three-solid shape, 48×48 views of a smooth scene. The paper's results are on gigapixel images and real captured scenes, where there is far more detail for the tables to hold and far more for a small MLP to fail at. The ties in §4.4 and §4.5 are results about easy problems.
+- **Scaled-down settings.** 12 levels and 2¹⁵ rows against the paper's 16 and 2¹⁹.
+- **Photo fitting is memorisation.** The model is scored on the pixels it was trained on. This measures speed and compactness of storage, not generalisation.
+- **No view dependence, no occupancy grid.** The radiance field has no reflections, and rays are sampled uniformly with no empty-space skipping, which is a large part of the published system's speed.
+- **Learning rates were chosen from two or three values per model**, not tuned carefully. A better-tuned frequency baseline would narrow the gaps somewhat.
+- **Baselines are 2020-era.** There is no comparison with later encodings (tensor factorisations, Gaussian splats).
+- **Three seeds.** Enough for the photo results, where ranges are tiny. Thin for the radiance field, where the hash model's seeds span 5 dB.
+- **Timings include contention** from two runs sharing two cores. They are comparable with each other and not with another machine.
+- **The C kernel covers 2-D inference only.** No training, no 3-D, no hand-written SIMD.
+
+---
+
+## 7. Reproducing
+
+Requirements: Python 3.10 or later, PyTorch, scikit-learn (for the two photos), Pillow, matplotlib, pytest. A C compiler for the kernel (skipped if absent). No GPU, no downloads.
+
+```bash
+pip install -r requirements.txt
+
+python -m ingp all         # train 66 runs, run 8 experiments, write figures and tables
+python -m ingp list        # score, size and training time of every run
+```
+
+`all` takes about 35 minutes on two cores (60 CPU-minutes of training). Each stage can be run alone and training is cached per run:
+
+```bash
+python -m ingp train --only nerf          # one sweep
+python -m ingp analyze --only kernel      # one experiment
+python -m ingp report                     # figures, tables.md, summary.json
+```
+
+**Rendering the shipped model without training anything.** The photo model is committed under `results/models/` (1.2 MB). It is a function of continuous coordinates, so it can be rendered at any resolution:
+
+```bash
+python scripts/render.py --width 1920 --engine c --threads 2 --out china_1920.png
+```
+
+```
+1920x1281 rendered with c in 0.84 s (2.93 megapixels per second) -> china_1920.png
+```
+
+**Building the kernel by hand.**
+
+```bash
+gcc -O3 -march=native -fopenmp -o hashgrid kernel/hashgrid.c -lm
+gcc -O3 -march=native -fopenmp -DTEXTBOOK_MLP -o hashgrid_textbook kernel/hashgrid.c -lm
+```
+
+**Expect different timings.** Quality numbers should reproduce to within a few tenths of a dB. Timings depend on the machine; the ratios are what to compare. See [`docs/REPRODUCING.md`](docs/REPRODUCING.md).
+
+**Docker.** `docker build -t ingp . && docker run --rm -v "$PWD/results:/work/results" ingp`. The Dockerfile has not been built; the environment this was developed in has no Docker daemon.
+
+---
+
+## 8. Repository layout
+
+```
+ingp/
+  encoding.py          identity, frequency and multiresolution hash encodings
+  field.py             encoding + MLP
+  scene.py             analytic 3-D scene and cameras
+  render.py            ray-box intersection and volume rendering
+  tasks.py             photo, signed-distance and radiance-field tasks
+  train.py             fitting loop that records quality against steps and seconds
+  export.py            binary export for the C kernel; build and run helpers
+  registry.py          the 66 runs
+  runner.py            parallel, cached execution
+  store.py             SQLite store for runs and measurements
+  stats.py             summaries over seeds
+  experiments/         the eight experiments, E1–E8
+  report/              figures and tables
+  cli.py               python -m ingp {train,analyze,report,all,list}
+kernel/
+  hashgrid.c           C inference kernel with OpenMP
+tests/                 51 tests
+scripts/
+  render.py            render the shipped model at any resolution
+viewer/                TypeScript page comparing methods at equal training time
+results/
+  figures/             the seven figures in this README
+  pictures/            reconstructions at every evaluation step
+  tables.md            every table, generated
+  summary.json         every measurement, machine-readable
+  results.sqlite       the same, queryable
+  models/              the trained photo model
+docs/
+  BLOG.md              the story of this project as a blog post
+  METHODS.md           exact definitions
+  EXPERIMENT_LOG.md    what was tried, in order
+  REPRODUCING.md       timings, determinism, how to extend
+```
+
+---
+
+## 9. The library
+
+**Encode points.**
+
+```python
+import torch
+from ingp.encoding import EncodingConfig, HashEncoding
+
+enc = HashEncoding(2, EncodingConfig(levels=12, log2_table=15, base_res=8, max_res=512))
+enc(torch.rand(1000, 2)).shape        # [1000, 24]: 12 levels x 2 features
+enc.level_stats()[-1]                 # finest level: 263,169 vertices in 32,768 rows
+```
+
+**Fit a photo.**
+
+```python
+from ingp.tasks import TaskConfig
+from ingp.train import RunConfig, TrainConfig, fit
+
+result = fit(RunConfig("demo", TaskConfig("image", "flower"), train=TrainConfig(steps=200)))
+result["history"]                     # step, seconds and PSNR at each evaluation point
+```
+
+**Fit a radiance field and render a new view.**
+
+```python
+from ingp.encoding import EncodingConfig
+from ingp.render import render_image
+from ingp.tasks import radiance_from
+from ingp.train import load
+
+cfg = RunConfig("scene", TaskConfig("nerf"), EncodingConfig(levels=8, base_res=4, max_res=128),
+                train=TrainConfig(steps=200, batch=1024))
+fit(cfg, "runs/scene")
+field, _ = load("runs/scene")
+image = render_image(radiance_from(field), azimuth=70.0, elevation=30.0, size=96)
+```
+
+**Export to the C kernel.**
+
+```python
+from ingp.export import build_kernel, export_field, run_kernel
+from ingp.train import load
+
+field, _ = load("results/models/china-hash")
+export_field(field, "model.bin")
+image, stats = run_kernel(build_kernel("build"), "model.bin", 1920, 1281, threads=2)
+```
+
+**Design decisions:**
+
+- *Dense where possible, hashed where necessary*, decided per level, as in the paper. A test checks that dense levels never collide and hashed levels follow the published formula.
+- *Time is measured, not assumed.* Every evaluation point records training seconds, so methods can be compared at equal time as well as equal steps. Several conclusions here differ between the two.
+- *The C kernel is tested against PyTorch* over hashed and dense levels, both lookup modes and several MLP depths, and the two MLP loop forms are tested against each other.
+- *Analytic ground truth for 3-D.* The scene is a formula, so there is no dataset to download and no ambiguity about the right answer.
+- *Experiments write to a store; figures only read from it.*
+
+---
+
+## 10. Viewer
+
+A single page with one slider of training time. For each method it shows the best picture that method had produced by that moment, next to the original, and outlines whichever is ahead. It makes the crossover in §4.1 visible: frequency encoding leads for the first second or two, then the hash encoding passes it and keeps going.
+
+```bash
+make viewer        # builds, copies the pictures, serves on http://localhost:8000
+```
+
+Written in TypeScript with no runtime dependencies; its pure functions are tested under Node.
+
+---
+
+## 11. Testing
+
+```bash
+make test           # 51 Python tests, under a minute
+make viewer-test    # 6 TypeScript tests
+make lint           # pyflakes
+```
+
+What the tests pin down:
+
+- **Encoding**: resolutions grow geometrically between the two ends; dense levels give every vertex its own row; hashed rows match the published formula computed independently; interpolation reproduces a linear function exactly and is continuous across cell boundaries; gradients reach only the four corners of the cell a point lies in, with weights summing to one.
+- **Scene and rendering**: the distance function has unit gradient; an empty field renders as background and an opaque one as its colour; a unit path through density ln 2 transmits exactly half; rays that miss the cube return background.
+- **Tasks**: a field that returns the true image scores infinite PSNR; the true distance function scores IoU 1; training and test cameras do not overlap.
+- **Training**: same seed, same curve; the hash encoding beats raw coordinates at equal steps; a saved run reloads to the same score.
+- **Kernel**: C and PyTorch agree within one level of 255 across eight configurations; one and two threads give identical images; truncated and corrupt model files are rejected.
+- **Pipeline**: all 66 runs in miniature, all eight experiments, the report.
+- **Shipped results**: the committed model reproduces its stored score, and every figure appears in this README.
+
+Continuous integration (`.github/workflows/ci.yml`) runs lint and both suites on every push.
+
+---
+
+## 12. References
+
+- Müller, Evans, Schied, Keller. *Instant Neural Graphics Primitives with a Multiresolution Hash Encoding.* ACM Transactions on Graphics (SIGGRAPH) 2022. [arXiv:2201.05989](https://arxiv.org/abs/2201.05989)
+- Mildenhall, Srinivasan, Tancik, Barron, Ramamoorthi, Ng. *NeRF: Representing Scenes as Neural Radiance Fields for View Synthesis.* ECCV 2020. [arXiv:2003.08934](https://arxiv.org/abs/2003.08934)
+- Tancik et al. *Fourier Features Let Networks Learn High Frequency Functions in Low Dimensional Domains.* NeurIPS 2020. [arXiv:2006.10739](https://arxiv.org/abs/2006.10739)
+- Park, Florence, Straub, Newcombe, Lovegrove. *DeepSDF: Learning Continuous Signed Distance Functions for Shape Representation.* CVPR 2019. [arXiv:1901.05103](https://arxiv.org/abs/1901.05103)
+- Teschner, Heidelberger, Müller, Pomeranets, Gross. *Optimized Spatial Hashing for Collision Detection of Deformable Objects.* VMV 2003. (The spatial hash.)
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).
